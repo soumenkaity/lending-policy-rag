@@ -1,5 +1,7 @@
 """Thin HTTP clients for embeddings and chat. No framework: every request is visible here."""
 
+from functools import lru_cache
+
 import httpx
 
 from .config import Settings
@@ -23,6 +25,8 @@ def embed(settings: Settings, texts: list[str]) -> list[list[float]]:
 
 
 def chat(settings: Settings, messages: list[dict]) -> str:
+    if settings.llm_provider == "anthropic":
+        return _claude_chat(settings, messages)
     try:
         if settings.llm_provider == "ollama":
             r = httpx.post(
@@ -50,4 +54,38 @@ def chat(settings: Settings, messages: list[dict]) -> str:
     except httpx.HTTPError as e:
         raise LLMError(f"Chat call failed ({e})") from e
 
-    raise LLMError(f"Unknown LLM_PROVIDER '{settings.llm_provider}' (use 'ollama' or 'openai')")
+    raise LLMError(f"Unknown LLM_PROVIDER '{settings.llm_provider}' (use 'ollama', 'anthropic' or 'openai')")
+
+
+@lru_cache(maxsize=1)
+def _claude_client():
+    import anthropic
+
+    return anthropic.Anthropic()  # reads ANTHROPIC_API_KEY from the environment
+
+
+def _claude_chat(settings: Settings, messages: list[dict]) -> str:
+    """Claude via the official SDK. The system prompt is a separate field, not a message.
+
+    Claude Opus 5.5 always thinks before it answers and rejects a temperature setting, so none is
+    sent; `effort` controls how much it thinks. max_tokens covers the thinking plus the answer.
+    """
+    import anthropic
+
+    system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+    turns = [m for m in messages if m["role"] != "system"]
+    try:
+        r = _claude_client().messages.create(
+            model=settings.chat_model,
+            max_tokens=16000,
+            messages=turns,
+            output_config={"effort": settings.llm_effort},
+            **({"system": system} if system else {}),
+        )
+    except anthropic.APIError as e:
+        raise LLMError(f"Claude call failed ({e})") from e
+    if r.stop_reason == "refusal":
+        raise LLMError("Claude declined the request (stop_reason=refusal)")
+    if r.stop_reason == "max_tokens":
+        raise LLMError("Claude's reply was cut off at max_tokens")
+    return "".join(b.text for b in r.content if b.type == "text")
