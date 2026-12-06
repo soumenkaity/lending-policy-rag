@@ -3,7 +3,8 @@
 A question-answering assistant for a lender's internal policy documents (eligibility, products,
 disbursement, fees, KYC, collections). It answers **only** from the policies, cites the exact
 section it used, and refuses when the policies don't cover the question. Everything runs locally
-and for free with [Ollama](https://ollama.com); any OpenAI-compatible API can be swapped in.
+and for free with [Ollama](https://ollama.com). Claude (`LLM_PROVIDER=anthropic`) or any
+OpenAI-compatible API can be used as the chat model instead.
 
 The emphasis is on **measuring** quality rather than eyeballing it: every design decision below
 is backed by numbers from the evaluation suite in [`evals/`](evals/).
@@ -41,7 +42,8 @@ see and test exactly what happens. The code is about 400 lines in [`src/lendrag/
 
 Evaluation set: 34 answerable questions written in everyday customer language, each labelled with
 the exact policy section that answers it, plus 6 out-of-scope questions (home loans, crypto, the CEO...)
-that must be refused. Full per-question reports: [3B](evals/results-qwen2.5-3b.md), [7B](evals/results-qwen2.5-7b.md).
+that must be refused. Full per-question reports: [3B](evals/results-qwen2.5-3b.md), [7B](evals/results-qwen2.5-7b.md),
+[Claude Opus 5.5](evals/results-claude-opus-5-5.md).
 
 **Retrieval** (section hit@4 = the exact answering section is among the 4 retrieved; MRR = mean 1/rank)
 
@@ -52,13 +54,16 @@ that must be refused. Full per-question reports: [3B](evals/results-qwen2.5-3b.m
 | Hybrid (BM25 + vector, RRF) | 94% | 0.89 |
 | Hybrid + query rewrite by `qwen2.5:3b` | 94% | 0.89 |
 | **Hybrid + query rewrite by `qwen2.5:7b`** | **100%** | **0.96** |
+| Hybrid + query rewrite by `claude-opus-5-5` | 100% | 0.96 |
 
-**End-to-end answers** (hybrid + rewrite, run locally on a laptop RTX 3050 with 4 GB)
+**End-to-end answers** (hybrid + rewrite; the qwen models run locally on a laptop RTX 3050 with
+4 GB, Claude through the Anthropic API)
 
 | Chat model | Answer accuracy | Cites the right section | False refusals | Out-of-scope refused | Median latency |
 |---|---|---|---|---|---|
 | `qwen2.5:3b` | 82% (28/34) | 82% | 3/34 | 6/6 | 13.7 s |
 | **`qwen2.5:7b`** | **100% (34/34)** | **100%** | **0/34** | **6/6** | 26.5 s |
+| `claude-opus-5-5` (effort `medium`) | 100% (34/34) | 100% | 0/34 | 6/6 | 8.1 s |
 
 ### What I learned building it
 
@@ -84,9 +89,11 @@ that must be refused. Full per-question reports: [3B](evals/results-qwen2.5-3b.m
    that fix, on a small synthetic set: it shows the pipeline works, not that it is perfect.
 
 **Trade-off:** on this 4 GB GPU the 7B model partly runs on the CPU, so answers take about 25 s.
-For production, the same code can call a hosted model (`LLM_PROVIDER=openai`), which would bring
-latency to 1–2 s. On a small local GPU, `CHAT_MODEL=qwen2.5:3b RETRIEVAL_MODE=hybrid` is the faster
-option, at lower accuracy.
+The same code on a hosted model (Claude Opus 5.5) gets the same accuracy in about 8 s: two model
+calls per question (rewrite + answer), each with some thinking before it answers. On a small local
+GPU, `CHAT_MODEL=qwen2.5:3b RETRIEVAL_MODE=hybrid` is the faster free option, at lower accuracy.
+The fact-match metric can't separate the 7B and Opus answers; an LLM judge can, see
+[evalkit](https://github.com/soumenkaity/llm-eval-harness).
 
 ## Run it
 
@@ -115,8 +122,17 @@ uv run python evals/run_eval.py --skip-llm   # retrieval only, fast
 uv run pytest
 ```
 
-All settings are environment variables; see [`.env.example`](.env.example). To use a hosted model,
-set `LLM_PROVIDER=openai`, `OPENAI_BASE_URL`, `OPENAI_API_KEY` and `CHAT_MODEL`.
+All settings are environment variables; see [`.env.example`](.env.example). Embeddings always come
+from Ollama. To use a hosted chat model:
+
+```bash
+# Claude: put these in .env (git-ignored) and pass it to uv
+#   LLM_PROVIDER=anthropic  CHAT_MODEL=claude-opus-5-5  ANTHROPIC_API_KEY=...  LLM_EFFORT=medium
+uv run --env-file .env python evals/run_eval.py --out results-claude-opus-5-5.md
+
+# Any OpenAI-compatible API (OpenAI, Groq, Together...)
+#   LLM_PROVIDER=openai  OPENAI_BASE_URL=...  OPENAI_API_KEY=...  CHAT_MODEL=...
+```
 
 ## Project layout
 
@@ -127,7 +143,7 @@ src/lendrag/
   ingest.py           chunk -> embed -> Qdrant + chunks.json
   retrieval.py        BM25, vector search, query rewrite, RRF fusion
   rag.py              prompt, evidence/answer parsing, citations, refusals
-  llm.py              HTTP clients for Ollama / OpenAI-compatible APIs
+  llm.py              chat clients: Ollama, Claude (Anthropic SDK), OpenAI-compatible APIs
   api.py, static/     FastAPI service and web UI
 evals/
   questions.jsonl     34 answerable questions (labelled with the exact policy section) + 6 out-of-scope
